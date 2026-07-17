@@ -250,6 +250,28 @@ fn message_has_per_request_protocol_version(message: &ClientJsonRpcMessage) -> b
     }
 }
 
+fn headers_use_modern_http(headers: &HeaderMap) -> bool {
+    headers
+        .get(HEADER_MCP_PROTOCOL_VERSION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|version| version >= ProtocolVersion::V_2026_07_28.as_str())
+}
+
+// Complete per-request identity metadata selects the discover lifecycle even
+// when protocolVersion requests older application-level semantics.
+fn message_uses_discover_lifecycle(message: &ClientJsonRpcMessage) -> bool {
+    matches!(
+        message,
+        ClientJsonRpcMessage::Request(request)
+            if !matches!(&request.request, ClientRequest::InitializeRequest(_))
+                && request
+                    .request
+                    .get_meta()
+                    .missing_required_keys(&ProtocolVersion::V_2026_07_28)
+                    .is_empty()
+    )
+}
+
 fn invalid_request_jsonrpc_response(
     id: Option<RequestId>,
     message: impl Into<Cow<'static, str>>,
@@ -891,13 +913,16 @@ where
             ))
         })?;
 
-        if self.config.json_response || jsonrpc_http_status(&first) != http::StatusCode::OK {
-            // This message is the whole reply, so `receiver` is dropped here and
-            // anything the handler emits afterwards is undeliverable. Cancel it so
-            // a still-running handler stops instead of running on unobserved: its
-            // terminal `send` would otherwise fail before adding the termination
-            // permit, leaving the serve loop parked forever. A no-op when the
-            // handler already completed.
+        let terminal = matches!(
+            &first,
+            ServerJsonRpcMessage::Response(_) | ServerJsonRpcMessage::Error(_)
+        );
+        if jsonrpc_http_status(&first) != http::StatusCode::OK
+            || (self.config.json_response && terminal)
+        {
+            // This terminal message is the whole reply, so `receiver` is dropped
+            // here and anything emitted afterwards is undeliverable. Cancel a
+            // still-running handler; this is a no-op after normal completion.
             request_ct.cancel();
             return jsonrpc_message_response(first, true);
         }
@@ -1158,15 +1183,16 @@ where
             return response;
         }
         let method = request.method().clone();
-        let allowed_methods = match self.config.stateful_mode {
+        let modern_http = headers_use_modern_http(request.headers());
+        let allowed_methods = match self.config.stateful_mode && !modern_http {
             true => "GET, POST, DELETE",
             false => "POST",
         };
         let result = match (method, self.config.stateful_mode) {
             (Method::POST, _) => self.handle_post(request).await,
             // if we're not in stateful mode, we don't support GET or DELETE because there is no session
-            (Method::GET, true) => self.handle_get(request).await,
-            (Method::DELETE, true) => self.handle_delete(request).await,
+            (Method::GET, true) if !modern_http => self.handle_get(request).await,
+            (Method::DELETE, true) if !modern_http => self.handle_delete(request).await,
             _ => {
                 // Handle other methods or return an error
                 let response = Response::builder()
@@ -1340,7 +1366,9 @@ where
             Err(response) => return Ok(response),
         };
 
-        if self.config.stateful_mode {
+        let modern_http =
+            headers_use_modern_http(&part.headers) || message_uses_discover_lifecycle(&message);
+        if self.config.stateful_mode && !modern_http {
             // do we have a session id?
             let session_id = part
                 .headers
